@@ -25,6 +25,7 @@ const (
 	dumpDownloadTimeout = 5 * time.Minute
 	maxDumpBytes        = 256 << 20
 	maxExpandedBytes    = 1 << 30
+	maxConcurrentDumps  = 4
 )
 
 var dumpHTTPClient = &http.Client{
@@ -47,17 +48,18 @@ type PlanReplayerConfig struct {
 
 type PlanReplayerRunner struct {
 	sync.Mutex
-	prepared   bool
-	finished   bool
-	dumpCount  int
-	archiveErr error
-	finishErr  error
-	inflight   sync.WaitGroup
-	finishDone chan struct{}
-	finalPath  string
-	Config     PlanReplayerConfig
-	zf         *os.File
-	zw         struct {
+	prepared      bool
+	finished      bool
+	dumpCount     int
+	archiveErr    error
+	finishErr     error
+	inflight      sync.WaitGroup
+	finishDone    chan struct{}
+	downloadSlots chan struct{}
+	finalPath     string
+	Config        PlanReplayerConfig
+	zf            *os.File
+	zw            struct {
 		writer *zip.Writer
 	}
 }
@@ -81,6 +83,10 @@ func (r *PlanReplayerRunner) Prepare() error {
 	}
 
 	r.finalPath = filepath.Join(r.Config.PlanReplayerDir, r.Config.PlanReplayerFileName+".zip")
+	// A same-name rerun must not expose an archive from an earlier run.
+	if err := os.Remove(r.finalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	zf, err := os.CreateTemp(filepath.Dir(r.finalPath), "."+filepath.Base(r.finalPath)+".tmp-*")
 	if err != nil {
 		return err
@@ -88,6 +94,9 @@ func (r *PlanReplayerRunner) Prepare() error {
 	r.zf = zf
 	r.zw.writer = zip.NewWriter(zf)
 	r.finishDone = make(chan struct{})
+	if r.downloadSlots == nil {
+		r.downloadSlots = make(chan struct{}, maxConcurrentDumps)
+	}
 	r.prepared = true
 	return nil
 }
@@ -172,6 +181,13 @@ func (r *PlanReplayerRunner) Dump(ctx context.Context, conn *sql.Conn, query, qu
 		}
 	} else if (downloadURL.Scheme != "http" && downloadURL.Scheme != "https") || downloadURL.Host == "" {
 		return errors.New("invalid plan replayer download URL")
+	}
+	// Keep the slot until the downloaded bytes have been written to the archive.
+	select {
+	case r.downloadSlots <- struct{}{}:
+		defer func() { <-r.downloadSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	b, err := downloadDump(ctx, downloadURL, dumpDownloadTimeout, maxDumpBytes, maxExpandedBytes)
 	if err != nil {

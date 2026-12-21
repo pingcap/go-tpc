@@ -344,6 +344,118 @@ func TestPlanReplayerConcurrentDump(t *testing.T) {
 	checkDumpZIP(t, filename, payload)
 }
 
+func TestPlanReplayerDownloadConcurrencyLimit(t *testing.T) {
+	payload := makeDumpZIP(t, false)
+	started := make(chan struct{}, maxConcurrentDumps+2)
+	served := make(chan struct{}, maxConcurrentDumps+2)
+	release := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/plan_replayer/dump/missing.zip" {
+			http.NotFound(w, r)
+			return
+		}
+		started <- struct{}{}
+		select {
+		case <-release:
+			_, _ = w.Write(payload)
+			served <- struct{}{}
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	runner, filename := newDumpRunner(t, server)
+	require.Equal(t, 4, cap(runner.downloadSlots))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	query := "plan replayer dump explain select 1"
+	newConn := func(token string) *sql.Conn {
+		return newDumpConn(t, &dumpDriver{columns: []string{"File_token"}, rows: [][]driver.Value{{token}}})
+	}
+	results := make(chan error, maxConcurrentDumps)
+	for i := 0; i < maxConcurrentDumps; i++ {
+		conn := newConn("valid.zip")
+		go func() { results <- runner.Dump(ctx, conn, query, "q1") }()
+	}
+	for i := 0; i < maxConcurrentDumps; i++ {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("downloads did not fill the available slots")
+		}
+	}
+	require.Len(t, runner.downloadSlots, maxConcurrentDumps)
+	queuedCtx, cancelQueued := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancelQueued()
+	require.ErrorIs(t, runner.Dump(queuedCtx, newConn("queued.zip"), query, "q2"), context.DeadlineExceeded)
+	require.EqualValues(t, maxConcurrentDumps, requests.Load())
+
+	// Even after the HTTP handlers send their payloads, the slots must remain
+	// held while the downloaded bytes wait for the outer ZIP writer.
+	func() {
+		runner.Lock()
+		defer runner.Unlock()
+		close(release)
+		for i := 0; i < maxConcurrentDumps; i++ {
+			select {
+			case <-served:
+			case <-ctx.Done():
+				t.Fatal("download handlers did not finish")
+			}
+		}
+		require.Never(t, func() bool {
+			return len(runner.downloadSlots) < maxConcurrentDumps
+		}, 100*time.Millisecond, 10*time.Millisecond)
+	}()
+	for i := 0; i < maxConcurrentDumps; i++ {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("downloads did not complete after releasing the writer")
+		}
+	}
+	require.Empty(t, runner.downloadSlots)
+	require.ErrorContains(t, runner.Dump(ctx, newConn("missing.zip"), query, "q3"), "HTTP status 404")
+	require.Empty(t, runner.downloadSlots)
+	require.NoError(t, runner.Dump(ctx, newConn("valid.zip"), query, "q4"))
+	require.Empty(t, runner.downloadSlots)
+	require.NoError(t, runner.Finish())
+	outer, err := zip.OpenReader(filename)
+	require.NoError(t, err)
+	defer outer.Close()
+	require.Len(t, outer.File, maxConcurrentDumps+1)
+}
+
+func TestPlanReplayerSameNameRerun(t *testing.T) {
+	payload := makeDumpZIP(t, false)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/plan_replayer/dump/valid.zip" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	first, filename := newDumpRunner(t, server)
+	query := "plan replayer dump explain select 1"
+	valid := newDumpConn(t, &dumpDriver{columns: []string{"File_token"}, rows: [][]driver.Value{{"valid.zip"}}})
+	require.NoError(t, first.Dump(context.Background(), valid, query, "q1"))
+	require.NoError(t, first.Finish())
+	checkDumpZIP(t, filename, payload)
+
+	second := &PlanReplayerRunner{Config: first.Config}
+	require.NoError(t, second.Prepare())
+	t.Cleanup(func() { _ = second.Finish() })
+	require.NoFileExists(t, filename)
+	failed := newDumpConn(t, &dumpDriver{columns: []string{"File_token"}, rows: [][]driver.Value{{"missing.zip"}}})
+	require.ErrorContains(t, second.Dump(context.Background(), failed, query, "q1"), "HTTP status 404")
+	require.ErrorContains(t, second.Finish(), "contains no dumps")
+	require.NoFileExists(t, filename)
+	require.NoFileExists(t, second.zf.Name())
+}
+
 func TestPlanReplayerDownloadLimits(t *testing.T) {
 	var buf bytes.Buffer
 	writer := zip.NewWriter(&buf)

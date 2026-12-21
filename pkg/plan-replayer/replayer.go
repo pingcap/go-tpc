@@ -16,9 +16,26 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
+
+const (
+	dumpDownloadTimeout = 5 * time.Minute
+	maxDumpBytes        = 256 << 20
+	maxExpandedBytes    = 1 << 30
+)
+
+var dumpHTTPClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer")
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		return nil
+	},
+}
 
 type PlanReplayerConfig struct {
 	Host                 string
@@ -35,6 +52,9 @@ type PlanReplayerRunner struct {
 	dumpCount  int
 	archiveErr error
 	finishErr  error
+	inflight   sync.WaitGroup
+	finishDone chan struct{}
+	finalPath  string
 	Config     PlanReplayerConfig
 	zf         *os.File
 	zw         struct {
@@ -60,31 +80,43 @@ func (r *PlanReplayerRunner) Prepare() error {
 			r.Config.WorkloadName, time.Now().Format("2006-01-02-15:04:05"))
 	}
 
-	fileName := fmt.Sprintf("%s.zip", r.Config.PlanReplayerFileName)
-	zf, err := os.Create(filepath.Join(r.Config.PlanReplayerDir, fileName))
+	r.finalPath = filepath.Join(r.Config.PlanReplayerDir, r.Config.PlanReplayerFileName+".zip")
+	zf, err := os.CreateTemp(filepath.Dir(r.finalPath), "."+filepath.Base(r.finalPath)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	r.zf = zf
-	// Create zip writer
 	r.zw.writer = zip.NewWriter(zf)
+	r.finishDone = make(chan struct{})
 	r.prepared = true
 	return nil
 }
 
 func (r *PlanReplayerRunner) Finish() error {
 	r.Lock()
-	defer r.Unlock()
 	if r.finished {
+		r.Unlock()
+		<-r.finishDone
 		return r.finishErr
 	}
 	if !r.prepared {
+		r.Unlock()
 		return errors.New("plan replayer archive has not been prepared")
 	}
+	// Stop admitting dumps and let the already admitted ones finish without the lock.
 	r.finished = true
+	r.Unlock()
+	r.inflight.Wait()
+
+	r.Lock()
+	defer r.Unlock()
+	defer close(r.finishDone)
 	r.finishErr = errors.Join(r.archiveErr, r.zw.writer.Close(), r.zf.Close())
 	if r.dumpCount == 0 {
 		r.finishErr = errors.Join(r.finishErr, errors.New("plan replayer archive contains no dumps"))
+	}
+	if r.finishErr == nil {
+		r.finishErr = os.Rename(r.zf.Name(), r.finalPath)
 	}
 	if r.finishErr != nil {
 		r.finishErr = errors.Join(r.finishErr, os.Remove(r.zf.Name()))
@@ -100,13 +132,19 @@ func (r *PlanReplayerRunner) DumpAndLogError(ctx context.Context, conn *sql.Conn
 
 func (r *PlanReplayerRunner) Dump(ctx context.Context, conn *sql.Conn, query, queryName string) error {
 	r.Lock()
-	defer r.Unlock()
 	if !r.prepared || r.finished {
+		r.Unlock()
 		return errors.New("plan replayer archive is not open")
 	}
 	if r.archiveErr != nil {
-		return r.archiveErr
+		err := r.archiveErr
+		r.Unlock()
+		return err
 	}
+	r.inflight.Add(1)
+	r.Unlock()
+	defer r.inflight.Done()
+
 	rows, err := conn.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("execute query %s failed %v", query, err)
@@ -123,37 +161,30 @@ func (r *PlanReplayerRunner) Dump(ctx context.Context, conn *sql.Conn, query, qu
 	}
 	if downloadURL.Scheme == "" && downloadURL.Host == "" {
 		// TODO: support tls for the status endpoint
+		host := r.Config.Host
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
 		downloadURL = &url.URL{
 			Scheme: "http",
-			Host:   net.JoinHostPort(r.Config.Host, strconv.Itoa(r.Config.StatusPort)),
+			Host:   net.JoinHostPort(host, strconv.Itoa(r.Config.StatusPort)),
 			Path:   "/plan_replayer/dump/" + token,
 		}
 	} else if (downloadURL.Scheme != "http" && downloadURL.Scheme != "https") || downloadURL.Host == "" {
 		return errors.New("invalid plan replayer download URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
-	if err != nil {
-		return fmt.Errorf("create plan replayer download request for %s failed", queryName)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		// Avoid logging a presigned URL, which can contain credentials.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("get plan replayer for query %s failed: HTTP status %d", queryName, resp.StatusCode)
-	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := downloadDump(ctx, downloadURL, dumpDownloadTimeout, maxDumpBytes, maxExpandedBytes)
 	if err != nil {
 		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
 	}
-	if err := validateDump(b); err != nil {
-		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
+
+	r.Lock()
+	defer r.Unlock()
+	if r.archiveErr != nil {
+		return r.archiveErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := r.writeDataIntoZW(b, queryName); err != nil {
 		r.archiveErr = fmt.Errorf("dump plan replayer for %s failed: %w", queryName, err)
@@ -181,24 +212,80 @@ func readDumpToken(rows *sql.Rows) (string, error) {
 			continue
 		}
 		// TiDB #69439 returns a file token or download URL plus optional guidance rows.
-		var item, value string
+		var item, value sql.NullString
 		if err := rows.Scan(&item, &value); err != nil {
 			return "", err
 		}
-		if item == "File token" || item == "Download URL" {
-			token = value
+		if item.Valid && (item.String == "File token" || item.String == "Download URL") {
+			if !value.Valid || strings.TrimSpace(value.String) == "" {
+				return "", errors.New("PLAN REPLAYER DUMP returned no token")
+			}
+			token = value.String
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	if token == "" {
+	if strings.TrimSpace(token) == "" {
 		return "", errors.New("PLAN REPLAYER DUMP returned no token")
 	}
 	return token, nil
 }
 
-func validateDump(data []byte) error {
+func downloadDump(ctx context.Context, downloadURL *url.URL, timeout time.Duration, maxBytes, maxExpanded int64) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
+	if err != nil {
+		return nil, errors.New("invalid plan replayer download request")
+	}
+	resp, err := dumpHTTPClient.Do(req)
+	if err != nil {
+		// Transport and redirect errors can contain presigned URLs, even in nested errors.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("plan replayer HTTP request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, errors.New("plan replayer download exceeds size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("read plan replayer HTTP response failed")
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("plan replayer download exceeds size limit")
+	}
+	if err := validateDump(ctx, data, maxExpanded); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func validateDump(ctx context.Context, data []byte, maxExpanded int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dump, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return err
@@ -206,17 +293,29 @@ func validateDump(data []byte) error {
 	if len(dump.File) == 0 {
 		return errors.New("downloaded plan replayer ZIP contains no members")
 	}
+	remaining := maxExpanded
 	for _, file := range dump.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if file.UncompressedSize64 > uint64(remaining) {
+			return errors.New("plan replayer ZIP exceeds expanded size limit")
+		}
 		reader, err := file.Open()
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(io.Discard, reader)
+		// Limit actual bytes as well as the advertised size, and still read to EOF for CRC checks.
+		n, err := io.Copy(io.Discard, io.LimitReader(contextReader{ctx: ctx, r: reader}, remaining+1))
 		if err := errors.Join(err, reader.Close()); err != nil {
 			return err
 		}
+		if n > remaining {
+			return errors.New("plan replayer ZIP exceeds expanded size limit")
+		}
+		remaining -= n
 	}
-	return nil
+	return ctx.Err()
 }
 
 // writeDataIntoZW will dump query stats information by following format in zip

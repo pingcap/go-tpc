@@ -12,10 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -46,11 +50,15 @@ func TestPlanReplayerDump(t *testing.T) {
 	}{
 		{name: "legacy_file_token", columns: legacyColumns, rows: legacyRows, wantPath: localPath},
 		{name: "item_value_file_token", columns: newColumns, rows: newRows, wantPath: localPath},
+		{name: "item_value_with_null_guidance", columns: newColumns, rows: [][]driver.Value{{"Note", nil}, {nil, nil}, {"File token", token}, {"Unknown", nil}}, wantPath: localPath},
 		{name: "item_value_download_url", columns: newColumns, presignedURL: true, wantPath: downloadPath},
 		{name: "query_error", queryErr: errors.New("query failed"), wantErr: "query failed"},
 		{name: "unexpected_columns", columns: []string{"Unknown", "Value"}, rows: newRows, wantErr: "unexpected PLAN REPLAYER DUMP columns"},
 		{name: "no_rows", columns: legacyColumns, wantErr: "returned no token"},
 		{name: "empty_token", columns: newColumns, rows: [][]driver.Value{{"File token", ""}}, wantErr: "returned no token"},
+		{name: "blank_token", columns: newColumns, rows: [][]driver.Value{{"File token", "  "}}, wantErr: "returned no token"},
+		{name: "null_token", columns: newColumns, rows: [][]driver.Value{{"File token", nil}}, wantErr: "returned no token"},
+		{name: "null_download_url", columns: newColumns, rows: [][]driver.Value{{"Download URL", nil}}, wantErr: "returned no token"},
 		{name: "only_guidance", columns: newColumns, rows: [][]driver.Value{{"Note", "rerun the dump"}}, wantErr: "returned no token"},
 		{name: "rows_error", columns: newColumns, rows: newRows, rowsErr: errors.New("read rows failed"), wantErr: "read rows failed"},
 		{name: "http_error", columns: newColumns, rows: newRows, status: http.StatusNotFound, wantPath: localPath, wantErr: "HTTP status 404"},
@@ -98,25 +106,30 @@ func TestPlanReplayerDump(t *testing.T) {
 			} else {
 				require.EqualValues(t, 1, requests.Load())
 			}
+			require.NoFileExists(t, filename)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.ErrorContains(t, runner.Finish(), "contains no dumps")
 				require.ErrorContains(t, runner.Finish(), "contains no dumps")
-				_, err := os.Stat(filename)
-				require.ErrorIs(t, err, os.ErrNotExist)
+				require.NoFileExists(t, filename)
+				require.NoFileExists(t, runner.zf.Name())
 				return
 			}
 
 			require.NoError(t, err)
 			require.NoError(t, runner.Finish())
 			require.NoError(t, runner.Finish())
+			require.NoFileExists(t, runner.zf.Name())
 			checkDumpZIP(t, filename, validZIP)
 		})
 	}
 }
 
 func TestPlanReplayerErrorLog(t *testing.T) {
-	server := httptest.NewServer(http.NotFoundHandler())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/bad%zz?signature=TEST")
+		w.WriteHeader(http.StatusFound)
+	}))
 	defer server.Close()
 	runner, _ := newDumpRunner(t, server)
 	conn := newDumpConn(t, &dumpDriver{queryErr: errors.New("diagnostic failed")})
@@ -129,13 +142,18 @@ func TestPlanReplayerErrorLog(t *testing.T) {
 	defer func() { os.Stdout = stdout }()
 	runner.DumpAndLogError(context.Background(), conn, "plan replayer dump explain select 1", "q1")
 	fmt.Println("Finished")
+	conn = newDumpConn(t, &dumpDriver{columns: []string{"Item", "Value"}, rows: [][]driver.Value{{"Download URL", server.URL + "/dump?signature=TEST"}}})
+	runner.DumpAndLogError(context.Background(), conn, "plan replayer dump explain select 1", "q1")
+	fmt.Println("[2026-12-21 10:00:00] execute run failed, err query timeout")
 	os.Stdout = stdout
 
 	_, err = output.Seek(0, io.SeekStart)
 	require.NoError(t, err)
 	contents, err := io.ReadAll(output)
 	require.NoError(t, err)
-	require.Equal(t, "dump query q1 plan replayer failed execute query plan replayer dump explain select 1 failed diagnostic failed\nFinished\n", string(contents))
+	const diagnosticLine = "dump query q1 plan replayer failed execute query plan replayer dump explain select 1 failed diagnostic failed\n"
+	const downloadLine = "dump query q1 plan replayer failed get plan replayer for query q1 failed: plan replayer HTTP request failed\n"
+	require.Equal(t, diagnosticLine+"Finished\n"+downloadLine+"[2026-12-21 10:00:00] execute run failed, err query timeout\n", string(contents))
 }
 
 func TestPlanReplayerPartialArchive(t *testing.T) {
@@ -171,8 +189,218 @@ func TestPlanReplayerFinishWriteError(t *testing.T) {
 	require.NoError(t, runner.zf.Close())
 	require.Error(t, runner.Finish())
 	require.Error(t, runner.Finish())
-	_, err := os.Stat(filename)
-	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoFileExists(t, filename)
+	require.NoFileExists(t, runner.zf.Name())
+}
+
+func TestPlanReplayerIPv6(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	payload := makeDumpZIP(t, false)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/plan_replayer/dump/valid.zip" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	require.NoError(t, server.Listener.Close())
+	server.Listener = listener
+	server.Start()
+	defer server.Close()
+	runner, filename := newDumpRunner(t, server)
+	runner.Config.Host = "[::1]"
+	conn := newDumpConn(t, &dumpDriver{columns: []string{"File_token"}, rows: [][]driver.Value{{"valid.zip"}}})
+	require.NoError(t, runner.Dump(context.Background(), conn, "plan replayer dump explain select 1", "q1"))
+	require.NoError(t, runner.Finish())
+	checkDumpZIP(t, filename, payload)
+}
+
+func TestPlanReplayerRedirect(t *testing.T) {
+	const signature = "signature=TEST"
+	t.Run("malformed_location", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "/bad%zz?"+signature)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer server.Close()
+		runner, filename := newDumpRunner(t, server)
+		conn := newDumpConn(t, &dumpDriver{columns: []string{"Item", "Value"}, rows: [][]driver.Value{{"Download URL", server.URL + "/dump?" + signature}}})
+		err := runner.Dump(context.Background(), conn, "plan replayer dump explain select 1", "q1")
+		require.ErrorContains(t, err, "HTTP request failed")
+		require.NotContains(t, err.Error(), signature)
+		require.NotContains(t, err.Error(), server.URL)
+		require.NotContains(t, err.Error(), "/bad%zz")
+		require.ErrorContains(t, runner.Finish(), "contains no dumps")
+		require.NoFileExists(t, filename)
+	})
+	t.Run("no_referer", func(t *testing.T) {
+		payload := makeDumpZIP(t, false)
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if referer := r.Referer(); referer != "" {
+				t.Errorf("redirect sent Referer: %q", referer)
+			}
+			_, _ = w.Write(payload)
+		}))
+		defer target.Close()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/download", http.StatusFound)
+		}))
+		defer server.Close()
+		runner, filename := newDumpRunner(t, server)
+		conn := newDumpConn(t, &dumpDriver{columns: []string{"Item", "Value"}, rows: [][]driver.Value{{"Download URL", server.URL + "/dump?" + signature}}})
+		require.NoError(t, runner.Dump(context.Background(), conn, "plan replayer dump explain select 1", "q1"))
+		require.NoError(t, runner.Finish())
+		checkDumpZIP(t, filename, payload)
+	})
+}
+
+func TestPlanReplayerDownloadTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	endpoint, err := url.Parse(server.URL + "/dump?signature=TEST")
+	require.NoError(t, err)
+	// A background context has no deadline. The download must impose its own.
+	_, err = downloadDump(context.Background(), endpoint, 100*time.Millisecond, maxDumpBytes, maxExpandedBytes)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotContains(t, err.Error(), "signature")
+}
+
+func TestPlanReplayerConcurrentDump(t *testing.T) {
+	payload := makeDumpZIP(t, false)
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/plan_replayer/dump/slow.zip" {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	runner, filename := newDumpRunner(t, server)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	columns := []string{"File_token"}
+	slow := newDumpConn(t, &dumpDriver{columns: columns, rows: [][]driver.Value{{"slow.zip"}}})
+	fast := newDumpConn(t, &dumpDriver{columns: columns, rows: [][]driver.Value{{"fast.zip"}}})
+	slowResult := make(chan error, 1)
+	go func() { slowResult <- runner.Dump(ctx, slow, "plan replayer dump explain select 1", "q0") }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow download did not start")
+	}
+	fastResult := make(chan error, 1)
+	go func() {
+		fastResult <- runner.Dump(context.Background(), fast, "plan replayer dump explain select 1", "q1")
+	}()
+	select {
+	case err := <-fastResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow download blocked another dump")
+	}
+	require.NoFileExists(t, filename)
+	finishResult := make(chan error, 1)
+	go func() { finishResult <- runner.Finish() }()
+	require.Eventually(t, func() bool {
+		runner.Lock()
+		defer runner.Unlock()
+		return runner.finished
+	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-finishResult:
+		t.Fatal("Finish returned before the admitted dump completed")
+	default:
+	}
+	require.ErrorContains(t, runner.Dump(context.Background(), fast, "plan replayer dump explain select 1", "q2"), "archive is not open")
+	repeatedFinish := make(chan error, 1)
+	go func() { repeatedFinish <- runner.Finish() }()
+	cancel()
+	select {
+	case err := <-slowResult:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled download did not return")
+	}
+	for _, result := range []chan error{finishResult, repeatedFinish} {
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Finish did not return after the download completed")
+		}
+	}
+	require.NoError(t, runner.Finish())
+	checkDumpZIP(t, filename, payload)
+}
+
+func TestPlanReplayerDownloadLimits(t *testing.T) {
+	var buf bytes.Buffer
+	writer := zip.NewWriter(&buf)
+	for _, name := range []string{"first.txt", "second.txt"} {
+		file, err := writer.Create(name)
+		require.NoError(t, err)
+		_, err = io.WriteString(file, strings.Repeat("a", 32))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	payload := buf.Bytes()
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked_%t", chunked), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if chunked {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				}
+				_, _ = w.Write(payload)
+			}))
+			defer server.Close()
+			endpoint, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			_, err = downloadDump(context.Background(), endpoint, dumpDownloadTimeout, int64(len(payload)-1), maxExpandedBytes)
+			require.ErrorContains(t, err, "download exceeds size limit")
+			_, err = downloadDump(context.Background(), endpoint, dumpDownloadTimeout, int64(len(payload)), 63)
+			require.ErrorContains(t, err, "ZIP exceeds expanded size limit")
+			data, err := downloadDump(context.Background(), endpoint, dumpDownloadTimeout, int64(len(payload)), 64)
+			require.NoError(t, err)
+			require.Equal(t, payload, data)
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	reader := contextReader{ctx: ctx, r: strings.NewReader("data")}
+	_, err := reader.Read(make([]byte, 1))
+	require.NoError(t, err)
+	cancel()
+	_, err = reader.Read(make([]byte, 1))
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, validateDump(ctx, payload, maxExpandedBytes), context.Canceled)
+}
+
+func TestPlanReplayerRenameFailure(t *testing.T) {
+	payload := makeDumpZIP(t, false)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	runner, filename := newDumpRunner(t, server)
+	conn := newDumpConn(t, &dumpDriver{columns: []string{"File_token"}, rows: [][]driver.Value{{"valid.zip"}}})
+	require.NoError(t, runner.Dump(context.Background(), conn, "plan replayer dump explain select 1", "q1"))
+	require.NoFileExists(t, filename)
+	require.NoError(t, os.Mkdir(filename, 0700))
+	require.Error(t, runner.Finish())
+	require.DirExists(t, filename)
+	require.NoFileExists(t, runner.zf.Name())
 }
 
 func newDumpRunner(t *testing.T, server *httptest.Server) (*PlanReplayerRunner, string) {
@@ -186,7 +414,10 @@ func newDumpRunner(t *testing.T, server *httptest.Server) (*PlanReplayerRunner, 
 	}}
 	require.NoError(t, runner.Prepare())
 	t.Cleanup(func() { _ = runner.Finish() })
-	return runner, filepath.Join(runner.Config.PlanReplayerDir, "replayer.zip")
+	filename := filepath.Join(runner.Config.PlanReplayerDir, "replayer.zip")
+	require.NoFileExists(t, filename)
+	require.Equal(t, filepath.Dir(filename), filepath.Dir(runner.zf.Name()))
+	return runner, filename
 }
 
 func makeDumpZIP(t *testing.T, empty bool) []byte {

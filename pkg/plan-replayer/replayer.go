@@ -2,15 +2,20 @@ package plan_replayer
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -25,11 +30,14 @@ type PlanReplayerConfig struct {
 
 type PlanReplayerRunner struct {
 	sync.Mutex
-	prepared bool
-	finished bool
-	Config   PlanReplayerConfig
-	zf       *os.File
-	zw       struct {
+	prepared   bool
+	finished   bool
+	dumpCount  int
+	archiveErr error
+	finishErr  error
+	Config     PlanReplayerConfig
+	zf         *os.File
+	zw         struct {
 		writer *zip.Writer
 	}
 }
@@ -68,44 +76,145 @@ func (r *PlanReplayerRunner) Finish() error {
 	r.Lock()
 	defer r.Unlock()
 	if r.finished {
-		return nil
+		return r.finishErr
 	}
-	err := r.zw.writer.Close()
-	if err != nil {
-		return err
+	if !r.prepared {
+		return errors.New("plan replayer archive has not been prepared")
 	}
 	r.finished = true
-	return r.zf.Close()
+	r.finishErr = errors.Join(r.archiveErr, r.zw.writer.Close(), r.zf.Close())
+	if r.dumpCount == 0 {
+		r.finishErr = errors.Join(r.finishErr, errors.New("plan replayer archive contains no dumps"))
+	}
+	if r.finishErr != nil {
+		r.finishErr = errors.Join(r.finishErr, os.Remove(r.zf.Name()))
+	}
+	return r.finishErr
+}
+
+func (r *PlanReplayerRunner) DumpAndLogError(ctx context.Context, conn *sql.Conn, query, queryName string) {
+	if err := r.Dump(ctx, conn, query, queryName); err != nil {
+		fmt.Printf("dump query %s plan replayer failed %v\n", queryName, err)
+	}
 }
 
 func (r *PlanReplayerRunner) Dump(ctx context.Context, conn *sql.Conn, query, queryName string) error {
 	r.Lock()
 	defer r.Unlock()
+	if !r.prepared || r.finished {
+		return errors.New("plan replayer archive is not open")
+	}
+	if r.archiveErr != nil {
+		return r.archiveErr
+	}
 	rows, err := conn.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("execute query %s failed %v", query, err)
 	}
 	defer rows.Close()
-	var token string
-	for rows.Next() {
-		err := rows.Scan(&token)
-		if err != nil {
-			return fmt.Errorf("execute query %s failed %v", query, err)
-		}
-	}
-	// TODO: support tls
-	resp, err := http.Get(fmt.Sprintf("http://%s:%v/plan_replayer/dump/%s", r.Config.Host, r.Config.StatusPort, token))
+	token, err := readDumpToken(rows)
 	if err != nil {
-		return fmt.Errorf("get plan replayer for query %s failed %v", queryName, err)
+		return fmt.Errorf("execute query %s failed: %w", query, err)
+	}
+
+	downloadURL, err := url.Parse(token)
+	if err != nil {
+		return errors.New("invalid plan replayer token")
+	}
+	if downloadURL.Scheme == "" && downloadURL.Host == "" {
+		// TODO: support tls for the status endpoint
+		downloadURL = &url.URL{
+			Scheme: "http",
+			Host:   net.JoinHostPort(r.Config.Host, strconv.Itoa(r.Config.StatusPort)),
+			Path:   "/plan_replayer/dump/" + token,
+		}
+	} else if (downloadURL.Scheme != "http" && downloadURL.Scheme != "https") || downloadURL.Host == "" {
+		return errors.New("invalid plan replayer download URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
+	if err != nil {
+		return fmt.Errorf("create plan replayer download request for %s failed", queryName)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		// Avoid logging a presigned URL, which can contain credentials.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
 	}
 	defer resp.Body.Close()
-	b, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("get plan replayer for query %s failed %v", queryName, err)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("get plan replayer for query %s failed: HTTP status %d", queryName, resp.StatusCode)
 	}
-	err = r.writeDataIntoZW(b, queryName)
+	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("dump plan replayer for %s failed %v", queryName, err)
+		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
+	}
+	if err := validateDump(b); err != nil {
+		return fmt.Errorf("get plan replayer for query %s failed: %w", queryName, err)
+	}
+	if err := r.writeDataIntoZW(b, queryName); err != nil {
+		r.archiveErr = fmt.Errorf("dump plan replayer for %s failed: %w", queryName, err)
+		return r.archiveErr
+	}
+	r.dumpCount++
+	return nil
+}
+
+func readDumpToken(rows *sql.Rows) (string, error) {
+	columns, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	if len(columns) != 1 && (len(columns) != 2 || columns[0] != "Item" || columns[1] != "Value") {
+		return "", fmt.Errorf("unexpected PLAN REPLAYER DUMP columns: %v", columns)
+	}
+
+	var token string
+	for rows.Next() {
+		if len(columns) == 1 {
+			if err := rows.Scan(&token); err != nil {
+				return "", err
+			}
+			continue
+		}
+		// TiDB #69439 returns a file token or download URL plus optional guidance rows.
+		var item, value string
+		if err := rows.Scan(&item, &value); err != nil {
+			return "", err
+		}
+		if item == "File token" || item == "Download URL" {
+			token = value
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", errors.New("PLAN REPLAYER DUMP returned no token")
+	}
+	return token, nil
+}
+
+func validateDump(data []byte) error {
+	dump, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return err
+	}
+	if len(dump.File) == 0 {
+		return errors.New("downloaded plan replayer ZIP contains no members")
+	}
+	for _, file := range dump.File {
+		reader, err := file.Open()
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(io.Discard, reader)
+		if err := errors.Join(err, reader.Close()); err != nil {
+			return err
+		}
 	}
 	return nil
 }

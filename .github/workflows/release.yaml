@@ -7,6 +7,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -58,8 +62,16 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            const releases = (await github.rest.repos.listReleases({ owner, repo })).data.filter(r => r.draft && r.tag_name.startsWith('latest'));
-            for (const r of releases) { await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id }).catch(_ => {}); }
+            const currentTag = `latest-${context.sha}`;
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            const legacyDrafts = releases.filter(r => r.draft && r.tag_name.startsWith('latest') && r.tag_name !== currentTag);
+            for (const release of legacyDrafts) {
+              try {
+                await github.rest.repos.deleteRelease({ owner, repo, release_id: release.id });
+              } catch (error) {
+                core.warning(`Failed to delete legacy draft release ${release.tag_name} (${release.id}): ${error.message}`);
+              }
+            }
       - name: Clean legacy latest tags
         if: github.event.ref == 'refs/heads/master'
         run: |

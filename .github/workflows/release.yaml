@@ -4,31 +4,39 @@ on:
     tags: ['v*']
     branches: [ master ]
 
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-go@v3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: 1.25.x
-      - uses: actions/checkout@v2
+          cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Release
         if: github.event.ref != 'refs/heads/master'
-        uses: goreleaser/goreleaser-action@v1
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
         with:
-          version: latest
+          version: v2.20.3  # Last successful release build
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build
         if: github.event.ref == 'refs/heads/master'
-        uses: goreleaser/goreleaser-action@v1
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
         with:
-          version: latest
+          version: v2.20.3  # Last successful release build
           args: build --snapshot --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -41,7 +49,7 @@ jobs:
           tar -zcf go-tpc_latest_darwin_arm64.tar.gz -C dist/go-tpc_darwin_arm64_v8.0 go-tpc
 
       - name: Release latest build
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5  # v3.1.1
         if: github.event.ref == 'refs/heads/master'
         with:
           name: Latest Build
@@ -49,13 +57,21 @@ jobs:
           files: |
             *.tar.gz
       - name: Clean legacy latest releases
-        uses: actions/github-script@v6
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         if: github.event.ref == 'refs/heads/master'
         with:
           script: |
             const { owner, repo } = context.repo;
-            const releases = (await github.rest.repos.listReleases({ owner, repo })).data.filter(r => r.draft && r.tag_name.startsWith('latest'));
-            for (const r of releases) { await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id }).catch(_ => {}); }
+            const currentTag = `latest-${context.sha}`;
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            const legacyDrafts = releases.filter(r => r.draft && r.tag_name.startsWith('latest') && r.tag_name !== currentTag);
+            for (const release of legacyDrafts) {
+              try {
+                await github.rest.repos.deleteRelease({ owner, repo, release_id: release.id });
+              } catch (error) {
+                core.warning(`Failed to delete legacy draft release ${release.tag_name} (${release.id}): ${error.message}`);
+              }
+            }
       - name: Clean legacy latest tags
         if: github.event.ref == 'refs/heads/master'
         run: |

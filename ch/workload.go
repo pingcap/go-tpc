@@ -340,10 +340,7 @@ func (w *Workloader) DBName() string {
 
 func (w *Workloader) dumpPlanReplayer(ctx context.Context, s *chState, query, queryName string) {
 	query = strings.Replace(query, "/*PLACEHOLDER*/", "plan replayer dump explain", 1)
-	err := w.PlanReplayerRunner.Dump(ctx, s.Conn, query, queryName)
-	if err != nil {
-		fmt.Printf("dump query %s plan replayer failed %v", queryName, err)
-	}
+	w.PlanReplayerRunner.DumpAndLogError(ctx, s.Conn, query, queryName)
 }
 
 func (w *Workloader) IsPlanReplayerDumpEnabled() bool {

@@ -183,10 +183,7 @@ func (w *Workloader) Check(ctx context.Context, threadID int) error {
 
 func (w *Workloader) dumpPlanReplayer(ctx context.Context, s *rawsqlState, query, queryName string) {
 	query = "plan replayer dump explain " + query
-	err := w.PlanReplayerRunner.Dump(ctx, s.Conn, query, queryName)
-	if err != nil {
-		fmt.Printf("dump query %s plan replayer failed %v", queryName, err)
-	}
+	w.PlanReplayerRunner.DumpAndLogError(ctx, s.Conn, query, queryName)
 }
 
 func (w *Workloader) IsPlanReplayerDumpEnabled() bool {
